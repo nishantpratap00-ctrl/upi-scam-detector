@@ -21,7 +21,6 @@ class ScamDetectorService {
     defaultValue: 'YOUR_GOOGLE_SAFE_BROWSING_API_KEY',
   );
 
-
   static Future<ScanResult> analyzeInput(String input) async {
     final trimmed = input.trim();
     if (trimmed.toLowerCase().startsWith('upi://')) {
@@ -40,25 +39,58 @@ class ScamDetectorService {
       final uri = Uri.parse(upiString);
       final params = uri.queryParameters;
 
-      details['Type'] = uri.host.toUpperCase();
-      details['UPI ID'] = params['pa'] ?? 'Missing';
-      details['Payee Name'] = params['pn'] ?? 'Unknown';
-      details['Amount'] = params['am'] ?? 'Not specified';
-      details['Note'] = params['tn'] ?? 'None';
+      final pa = params['pa'] ?? '';
+      final pn = params['pn'] ?? 'Unknown';
+      final am = params['am'] ?? '';
+      final tn = params['tn'] ?? '';
+      final mode = params['mode'] ?? '';
 
-      if (uri.host.toLowerCase() == 'collect') {
+      details['Type'] = uri.host.toUpperCase();
+      details['UPI ID'] = pa.isEmpty ? 'Missing' : pa;
+      details['Payee Name'] = pn;
+      details['Amount'] = am.isEmpty ? 'Not specified' : '₹$am';
+      details['Note'] = tn.isEmpty ? 'None' : tn;
+
+      // 1. Collect / Intent manipulation check
+      if (uri.host.toLowerCase() == 'collect' || mode == '02') {
         score += 65;
-        reasons.add('DANGER: This QR requests money (COLLECT) instead of paying.');
+        reasons.add('DANGER: This QR requests/collects money instead of standard payment.');
       }
-      if (!(params['pa'] ?? '').contains('@')) {
-        score += 50;
-        reasons.add('Invalid UPI ID format.');
+
+      // 2. Invalid UPI ID format
+      if (!pa.contains('@') || pa.isEmpty) {
+        score += 55;
+        reasons.add('Invalid or missing UPI ID format.');
       }
-      final note = (params['tn'] ?? '').toLowerCase();
-      if (note.contains('kyc') || note.contains('refund') || note.contains('lottery')) {
-        score += 50;
-        reasons.add('Suspicious scam word found in payment note.');
+
+      // 3. Pre-filled amount check
+      if (am.isNotEmpty && (double.tryParse(am) ?? 0) > 0) {
+        score += 30;
+        reasons.add('Pre-filled amount (₹$am) detected. Never enter a UPI PIN to receive money.');
       }
+
+      // 4. Bait keywords in BOTH Payee Name (pn) and Note (tn)
+      final combinedText = '${pn.toLowerCase()} ${tn.toLowerCase()}';
+      final baitWords = ['kyc', 'refund', 'lottery', 'prize', 'cashback', 'reward', 'blocked', 'helpline'];
+      for (final word in baitWords) {
+        if (combinedText.contains(word)) {
+          score += 55;
+          reasons.add('Suspicious scam trigger "$word" found in Payee Name or Note.');
+          break;
+        }
+      }
+
+      // 5. Corporate/Bank Payee Name paired with personal UPI handle
+      final businessWords = ['bank', 'pvt', 'ltd', 'official', 'care', 'desk', 'support'];
+      final personalHandles = ['@ybl', '@okicici', '@oksbi', '@okaxis', '@okhdfcbank', '@paytm', '@upi'];
+      final hasBusinessName = businessWords.any((w) => pn.toLowerCase().contains(w));
+      final hasPersonalHandle = personalHandles.any((h) => pa.toLowerCase().endsWith(h));
+
+      if (hasBusinessName && hasPersonalHandle) {
+        score += 60;
+        reasons.add('Payee Name sounds like a company/bank ("$pn"), but uses a personal UPI handle ($pa).');
+      }
+
       if (reasons.isEmpty) {
         reasons.add('Valid UPI payment structure.');
       }
@@ -80,33 +112,53 @@ class ScamDetectorService {
     List<String> reasons = [];
 
     final lowerText = text.toLowerCase();
-    final scamWords = ['electricity disconnected', 'kyc', 'pan card', 'account blocked', 'lottery', '.apk'];
 
-    for (final word in scamWords) {
+    // 1. High-risk direct file downloads & severe scam phrases
+    final highRiskTriggers = ['.apk', '.exe', 'electricity disconnected', 'account blocked'];
+    for (final word in highRiskTriggers) {
       if (lowerText.contains(word)) {
-        score += 35;
-        reasons.add('Contains scam trigger keyword: "$word"');
+        score += 65;
+        reasons.add('High-risk trigger detected: "$word"');
       }
     }
 
-    if (lowerText.contains('bit.ly') || lowerText.contains('tinyurl.com')) {
+    // 2. Medium-risk phishing/scam keywords
+    final scamWords = ['kyc', 'pan card', 'lottery', 'refund', 'cashback', 'reward', 'verify', 'sbi', 'hdfc'];
+    for (final word in scamWords) {
+      if (lowerText.contains(word)) {
+        score += 35;
+        reasons.add('Contains suspicious keyword: "$word"');
+      }
+    }
+
+    // 3. URL Shorteners & Risky Domain Extensions
+    if (lowerText.contains('bit.ly') || lowerText.contains('tinyurl.com') || lowerText.contains('t.co')) {
       score += 35;
       reasons.add('Uses a shortened link that hides the real website.');
     }
+    if (RegExp(r'\.(xyz|top|club|online|site|buzz|live)\b', caseSensitive: false).hasMatch(lowerText)) {
+      score += 35;
+      reasons.add('Uses a high-risk domain extension commonly abused for phishing.');
+    }
 
-    // Extract any URLs from the pasted SMS or QR code
+    // 4. Fixed URL Regex (matches links with OR without http:// and www.)
     final urlRegex = RegExp(
-      r'((https?:\/\/)|(www\.))[-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_\+.~#?&//=]*)',
+      r'((https?:\/\/)?([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(:\d+)?(\/[^\s]*)?)',
       caseSensitive: false,
     );
     final extractedUrls = urlRegex.allMatches(text).map((m) => m.group(0)!).toList();
 
     for (String url in extractedUrls) {
-      if (!url.startsWith('http')) {
+      if (url.toLowerCase().startsWith('http://')) {
+        score += 25;
+        reasons.add('Unencrypted HTTP link detected.');
+      }
+
+      if (!url.toLowerCase().startsWith('http')) {
         url = 'https://$url';
       }
 
-      // Query the live Google Safe Browsing API
+      // Query the live Google Safe Browsing v4 API
       final threatType = await _checkGoogleSafeBrowsing(url);
       if (threatType != null) {
         score += 90;
@@ -127,7 +179,7 @@ class ScamDetectorService {
 
   /// Sends the URL to Google Safe Browsing v4 API and returns the threat type if unsafe
   static Future<String?> _checkGoogleSafeBrowsing(String url) async {
-    if (_safeBrowsingApiKey == 'YOUR_API_KEY_HERE' || _safeBrowsingApiKey.isEmpty) {
+    if (_safeBrowsingApiKey == 'YOUR_GOOGLE_SAFE_BROWSING_API_KEY' || _safeBrowsingApiKey.isEmpty) {
       return null;
     }
 
